@@ -2421,6 +2421,29 @@ function PgCli({clients,disputes,invoices,setModal,openClientDetail,deleteClient
   return(<div>
     <div className="flex justify-between items-center mb-4">
       <h1 className="page-title" style={{marginBottom:0}}>Clientes</h1>
+      <button className="btn btn-outline btn-sm" style={{marginLeft:'8px'}} onClick={async()=>{
+        toast('Buscando clientes del portal...','info');
+        try{
+          const{data:subs,error}=await _supa.from('portal_submissions').select('*').eq('imported',false);
+          if(error){toast('Error al leer portal: '+error.message,'error');return;}
+          if(!subs||subs.length===0){toast('No hay clientes nuevos del portal','info');return;}
+          for(const sub of subs){
+            addClient({
+              id:sub.id,nombre:sub.nombre,apellido:sub.apellido,email:sub.email,
+              telefono:sub.telefono,dob:sub.dob,ssn4:sub.ssn4,
+              direccion:sub.direccion,employer:sub.employer,plan:sub.plan,
+              stage:'Lead',scores:{experian:0,equifax:0,transunion:0},
+              scoreHistory:[],accounts:[],reportData:null,
+              uploadedBureaus:[],pendingReportFiles:[],
+              hasPhotoId:sub.has_photo_id||false,hasProofAddress:sub.has_proof_address||false,
+              photoIdName:sub.photo_id_name||null,proofAddressName:sub.proof_address_name||null,
+              notes:[],createdAt:sub.created_at,source:'portal',_silent:true
+            });
+            await _supa.from('portal_submissions').update({imported:true}).eq('id',sub.id);
+          }
+          toast(subs.length+' cliente(s) importado(s) del portal','success');
+        }catch(e){toast('Error: '+e.message,'error');}
+      }}><Icon name="download" size={12}/> Importar del Portal</button>
       <button className="btn btn-primary" onClick={()=>setModal('addClient')}><Icon name="plus" size={14}/> Nuevo Cliente</button>
     </div>
     <div className="search-box"><Icon name="search" size={16}/><input placeholder="Buscar clientes..." value={search} onChange={e=>setSearch(e.target.value)}/></div>
@@ -2473,6 +2496,13 @@ function PgCliDetail({client,disputes,invoices,updateClient,addDispute,updateDis
       {['overview','reportes','disputas','scores','notas'].map(t=><div key={t} className={`tab ${tab===t?'active':''}`} onClick={()=>setTab(t)}>{t==='overview'?'General':t==='reportes'?'Reportes':t==='disputas'?'Disputas':t==='scores'?'Scores':'Notas'}</div>)}
     </div>
     {tab==='overview'&&<div>
+      {client.pendingReportFiles&&client.pendingReportFiles.length>0&&!client.reportData&&<div style={{padding:'14px 16px',background:'var(--yellow-bg)',borderRadius:'var(--radius-sm)',border:'1px solid var(--warn)',marginBottom:'16px',display:'flex',alignItems:'center',justifyContent:'space-between',gap:'12px'}}>
+        <div>
+          <p style={{fontSize:'13px',fontWeight:700,color:'var(--warn)'}}>Reportes pendientes de análisis</p>
+          <p style={{fontSize:'11px',color:'var(--text2)',marginTop:'2px'}}>{(client.pendingReportFiles||[]).join(', ')}</p>
+        </div>
+        <button className="btn btn-sm btn-primary" onClick={()=>setPage('subir')}>Analizar Ahora</button>
+      </div>}
       {client.pendingReportFiles&&client.pendingReportFiles.length>0&&!client.reportData&&<div style={{padding:'14px 16px',background:'var(--yellow-bg)',borderRadius:'var(--radius-sm)',border:'1px solid var(--warn)',marginBottom:'16px',display:'flex',alignItems:'center',justifyContent:'space-between',gap:'12px'}}>
         <div>
           <p style={{fontSize:'13px',fontWeight:700,color:'var(--warn)'}}>⏳ Reportes pendientes de análisis</p>
@@ -2928,33 +2958,17 @@ function PgPortal({addClient,settings,toast}){
   };
   const finish=async()=>{
     if(!f.nombre||!f.apellido||!f.email)return toast('Faltan campos requeridos','error');
-    const rd=f.reportData||null;
-    const newScores={experian:rd?.scores?.experian||0,equifax:rd?.scores?.equifax||0,transunion:rd?.scores?.transunion||0};
     const clientId=genId();
-    const fileToBase64=async(file)=>{
-      if(!file)return null;
-      return new Promise((resolve)=>{
-        const reader=new FileReader();
-        reader.onload=()=>resolve({name:file.name,type:file.type,size:file.size,data:reader.result});
-        reader.onerror=()=>resolve({name:file.name,type:file.type,size:file.size,data:null});
-        reader.readAsDataURL(file);
-      });
-    };
-    toast('Guardando información...','info');
-    const photoIdData=await fileToBase64(f.photoId);
-    const proofData=await fileToBase64(f.proofAddress);
-    const reportFiles=await Promise.all((f.pendingFiles||[]).map(fileToBase64));
     const submission={
       id:clientId,
       admin_user_id:'0296e89e-a82d-42d0-a4e9-ca8ef765c533',
       nombre:f.nombre,apellido:f.apellido,email:f.email,telefono:f.telefono,
       dob:f.dob,ssn4:f.ssn4,direccion:f.direccion,employer:f.employer,
-      plan:f.plan,scores:newScores,
+      plan:f.plan,
+      scores:{experian:0,equifax:0,transunion:0},
       has_photo_id:!!f.photoId,has_proof_address:!!f.proofAddress,
       photo_id_name:f.photoId?.name||null,proof_address_name:f.proofAddress?.name||null,
-      photo_id_data:photoIdData,proof_address_data:proofData,
-      report_files_data:reportFiles.filter(r=>r&&r.data),
-      pending_report_files:(f.pendingFiles||[]).map(x=>x.name),
+      pending_report_files:[],
       created_at:today(),status:'pending'
     };
     try{
@@ -2970,7 +2984,7 @@ function PgPortal({addClient,settings,toast}){
       <h2 style={{marginBottom:'8px',color:'var(--accent)',fontSize:'22px'}}>Gracias, {f.nombre}!</h2>
       <p style={{fontSize:'14px',color:'var(--text)',marginBottom:'8px',fontWeight:500}}>Tu informacion fue recibida exitosamente.</p>
       <p style={{fontSize:'13px',color:'var(--text2)',marginBottom:'24px',lineHeight:'1.8'}}>
-        Tus documentos fueron guardados de forma segura. Nuestro equipo revisara tu caso y se pondra en contacto contigo<br/>
+        Tus documentos fueron guardados de forma segura. Una vez que crees tu cuenta en SmartCredito, nuestro equipo podra ver tu reporte y comenzar a trabajar en tu caso<br/>
         al correo <strong>{f.email}</strong> en las proximas 24 horas.<br/>
         No necesitas hacer nada mas por ahora.
       </p>
@@ -3025,11 +3039,26 @@ function PgPortal({addClient,settings,toast}){
           </div>
         </div>}
         {step===6&&<div>
-          <h3 style={{marginBottom:'8px'}}>Paso 6: Reportes de Crédito</h3>
-          <p className="text-sm text-muted" style={{marginBottom:'10px'}}>Sube tus reportes — los revisaremos y te contactaremos pronto</p>
-          <div style={{padding:'10px 14px',background:'var(--accent-light)',borderRadius:'var(--radius-sm)',marginBottom:'16px'}}>
-            <p style={{fontSize:'11px',fontWeight:700,color:'var(--accent)',marginBottom:'4px'}}>¿Cómo obtenerlos gratis?</p>
-            <p style={{fontSize:'11px',color:'var(--text2)',lineHeight:'1.7'}}>1. Ve a <strong>annualcreditreport.com</strong><br/>2. Descarga el PDF de cada buró<br/>3. Súbelos aquí — puedes subir 1, 2 o 3 archivos</p>
+          <h3 style={{marginBottom:'8px'}}>Paso 6: Acceso a tu Reporte de Crédito</h3>
+          <p className="text-sm text-muted" style={{marginBottom:'16px'}}>Necesitamos acceso a tu reporte para comenzar a trabajar en tu caso</p>
+          <div style={{background:'var(--accent-light)',borderRadius:'var(--radius)',padding:'24px 20px',textAlign:'center',marginBottom:'16px'}}>
+            <div style={{fontSize:'36px',marginBottom:'12px'}}>📊</div>
+            <h4 style={{fontSize:'15px',fontWeight:700,color:'var(--text)',marginBottom:'8px'}}>Crea tu cuenta de monitoreo de crédito</h4>
+            <p style={{fontSize:'12px',color:'var(--text2)',marginBottom:'16px',lineHeight:'1.6'}}>
+              Con SmartCrédito obtienes tus 3 reportes de crédito en un solo lugar.<br/>
+              Nuestro equipo podrá ver tu reporte y comenzar a trabajar en tu caso de inmediato.
+            </p>
+            <div style={{background:'var(--surface2)',borderRadius:'var(--radius-sm)',padding:'12px',marginBottom:'16px',fontSize:'11px',color:'var(--text2)',lineHeight:'1.6'}}>
+              ✓ Los 3 bureaus en un solo lugar<br/>
+              ✓ Monitoreo diario de cambios<br/>
+              ✓ 7 días de prueba por $1<br/>
+              ✓ Cancela cuando quieras
+            </div>
+            <a href="https://www.smartcredito.com/join/?pid=20412" target="_blank" rel="noopener noreferrer"
+              style={{display:'block',background:'var(--accent)',color:'#fff',borderRadius:'99px',padding:'14px 24px',fontSize:'14px',fontWeight:700,textDecoration:'none',marginBottom:'8px'}}>
+              Crear mi cuenta en SmartCrédito →
+            </a>
+            <p style={{fontSize:'10px',color:'var(--text3)'}}>Serás redirigido a SmartCrédito.com — regresa aquí cuando termines</p>
           </div>
           <div style={{marginBottom:'16px'}}>
             <div
@@ -3076,7 +3105,7 @@ function PgPortal({addClient,settings,toast}){
         <div className="flex justify-between mt-8">
           <button className="btn btn-outline" onClick={step===1?undefined:goPrev} disabled={step===1}>{step>1?'Anterior':'—'}</button>
           <button className="btn btn-primary" onClick={step===totalSteps?finish:goNext} disabled={step===totalSteps&&analyzing}>
-  {step===totalSteps&&analyzing?'Analizando...':(step===totalSteps?'Finalizar':'Siguiente')}
+  {step===totalSteps?'Finalizar':'Siguiente'}
 </button>
         </div>
       </div>
@@ -3257,4 +3286,4 @@ ReactDOM.createRoot(document.getElementById('root')).render(<App/>);
 </html>
 <!-- build:20260413184624 -->
 <!-- build:20260413190951 -->
-<!-- build:20260414021651 -->
+<!-- build:20260414203916 -->
