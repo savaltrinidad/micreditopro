@@ -1768,21 +1768,55 @@ function App(){
 
   const loadFromSupabase=async()=>{
     try{
-      const [cls,dis,inv,evs]=await Promise.all([
-        sbLoad('clients'),sbLoad('disputes'),sbLoad('invoices'),sbLoad('events')
+      const [cls,dis,inv,evs,subs]=await Promise.all([
+        sbLoad('clients'),sbLoad('disputes'),sbLoad('invoices'),sbLoad('events'),sbLoad('portal_submissions')
       ]);
+      // Import unimported portal submissions as clients
+      const session=await sbGetSession();
+      if(session&&subs&&subs.length>0){
+        const uid=session.user.id;
+        const unimported=subs.filter(s=>!s.imported&&s.admin_user_id===uid);
+        for(const sub of unimported){
+          const newClient={
+            id:sub.id,user_id:uid,
+            nombre:sub.nombre,apellido:sub.apellido,email:sub.email,
+            telefono:sub.telefono,dob:sub.dob,ssn4:sub.ssn4,
+            direccion:sub.direccion,employer:sub.employer,plan:sub.plan,
+            stage:(sub.pending_report_files&&sub.pending_report_files.length>0)?'Pendiente Análisis':'Lead',
+            scores:sub.scores||{experian:0,equifax:0,transunion:0},
+            score_history:[],accounts:[],report_data:null,uploaded_bureaus:[],
+            pending_report_files:sub.pending_report_files||[],
+            has_photo_id:sub.has_photo_id||false,has_proof_address:sub.has_proof_address||false,
+            photo_id_name:sub.photo_id_name,proof_address_name:sub.proof_address_name,
+            photo_id_data:sub.photo_id_data,proof_address_data:sub.proof_address_data,
+            report_files_data:sub.report_files_data,
+            notes:[],created_at:sub.created_at,source:'portal'
+          };
+          await _supa.from('clients').upsert(newClient,{onConflict:'id'});
+          await _supa.from('portal_submissions').update({imported:true}).eq('id',sub.id);
+          cls.push(newClient);
+        }
+      }
       // Map snake_case back to camelCase
       setClients(cls.map(r=>({
         id:r.id,nombre:r.nombre,apellido:r.apellido,email:r.email,
         telefono:r.telefono,dob:r.dob,ssn4:r.ssn4,direccion:r.direccion,
         employer:r.employer,plan:r.plan,stage:r.stage,
         scores:r.scores||{experian:0,equifax:0,transunion:0},
-        scoreHistory:r.score_history||[],accounts:r.accounts||[],
-        reportData:r.report_data||null,uploadedBureaus:r.uploaded_bureaus||[],
+        scoreHistory:r.score_history||[],
+        accounts:r.accounts||[],
+        reportData:r.report_data||null,
+        uploadedBureaus:r.uploaded_bureaus||[],
         pendingReportFiles:r.pending_report_files||[],
-        hasPhotoId:r.has_photo_id,hasProofAddress:r.has_proof_address,
-        photoIdName:r.photo_id_name,proofAddressName:r.proof_address_name,
-        notes:r.notes||[],createdAt:r.created_at
+        hasPhotoId:r.has_photo_id||false,
+        hasProofAddress:r.has_proof_address||false,
+        photoIdName:r.photo_id_name||null,
+        proofAddressName:r.proof_address_name||null,
+        photoIdData:r.photo_id_data||null,
+        proofAddressData:r.proof_address_data||null,
+        reportFilesData:r.report_files_data||null,
+        notes:r.notes||[],
+        createdAt:r.created_at
       })));
       setDisputes(dis.map(r=>({
         id:r.id,clientId:r.client_id,accountName:r.account_name,
@@ -1972,7 +2006,27 @@ function App(){
     }
   };
 
-  return(<>
+  // If URL has #portal, show client portal directly without login
+  const isPortalLink=typeof window!=='undefined'&&window.location.hash==='#portal';
+  if(isPortalLink){
+    return <PgPortal addClient={addClient} settings={settings} toast={toast}/>;
+  }
+  if(authLoading){
+    return(
+      <div style={{minHeight:'100vh',display:'flex',alignItems:'center',justifyContent:'center',background:'var(--bg)'}}>
+        <div style={{textAlign:'center'}}>
+          <div style={{fontSize:'32px',marginBottom:'12px'}}>🏦</div>
+          <p style={{color:'var(--text2)',fontSize:'13px'}}>Cargando Mi Crédito Pro...</p>
+        </div>
+      </div>
+    );
+  }
+  if(!authUser){
+    return <PgLogin onLogin={()=>{setAuthLoading(true);loadFromSupabase();}}/>;
+  }
+
+
+return(<>
     <ToastContainer toasts={toasts} removeToast={removeToast}/>
     {showWizard&&clients.length===0&&settings.bizName==='Mi Crédito Pro'&&<OnboardingWizard settings={settings} setSettings={setSettings} onDone={()=>setShowWizard(false)}/>}
     <div className="top-navbar">
@@ -2401,21 +2455,7 @@ function PgCliDetail({client,disputes,invoices,updateClient,addDispute,updateDis
   const deleteNote=(nid)=>{updateClient(client.id,{notes:(client.notes||[]).filter(n=>n.id!==nid)});};
 
   // ── Auth Gate ──
-  if(authLoading){
-    return(
-      <div style={{minHeight:'100vh',display:'flex',alignItems:'center',justifyContent:'center',background:'var(--bg)'}}>
-        <div style={{textAlign:'center'}}>
-          <div style={{fontSize:'32px',marginBottom:'12px'}}>🏦</div>
-          <p style={{color:'var(--text2)',fontSize:'13px'}}>Cargando Mi Crédito Pro...</p>
-        </div>
-      </div>
-    );
-  }
-  if(!authUser){
-    return <PgLogin onLogin={()=>{setAuthLoading(true);loadFromSupabase();}}/>;
-  }
-
-  return(<div>
+    return(<div>
     <div className="detail-header">
       <button className="btn btn-outline btn-sm" onClick={()=>setPage('clientes')}><Icon name="back" size={14}/></button>
       <div className="detail-avatar">{(client.nombre||'?')[0]}{(client.apellido||'?')[0]}</div>
@@ -2886,30 +2926,51 @@ function PgPortal({addClient,settings,toast}){
       return null;
     }
   };
-  const finish=()=>{
+  const finish=async()=>{
     if(!f.nombre||!f.apellido||!f.email)return toast('Faltan campos requeridos','error');
     const rd=f.reportData||null;
     const newScores={experian:rd?.scores?.experian||0,equifax:rd?.scores?.equifax||0,transunion:rd?.scores?.transunion||0};
-    const pendingFileNames=(f.pendingFiles||[]).map(x=>x.name);
-    addClient({
+    const clientId=genId();
+    const fileToBase64=async(file)=>{
+      if(!file)return null;
+      return new Promise((resolve)=>{
+        const reader=new FileReader();
+        reader.onload=()=>resolve({name:file.name,type:file.type,size:file.size,data:reader.result});
+        reader.onerror=()=>resolve({name:file.name,type:file.type,size:file.size,data:null});
+        reader.readAsDataURL(file);
+      });
+    };
+    toast('Guardando información...','info');
+    const photoIdData=await fileToBase64(f.photoId);
+    const proofData=await fileToBase64(f.proofAddress);
+    const reportFiles=await Promise.all((f.pendingFiles||[]).map(fileToBase64));
+    const submission={
+      id:clientId,
+      admin_user_id:'0296e89e-a82d-42d0-a4e9-ca8ef765c533',
       nombre:f.nombre,apellido:f.apellido,email:f.email,telefono:f.telefono,
       dob:f.dob,ssn4:f.ssn4,direccion:f.direccion,employer:f.employer,
-      plan:f.plan,stage:pendingFileNames.length>0?'Pendiente Análisis':rd?'Activo':'Lead',pendingReportFiles:pendingFileNames,
-      scores:newScores,accounts:rd?.accounts||[],
-      reportData:rd,uploadedBureaus:rd?.uploadedBureaus||[],
-      hasPhotoId:!!f.photoId,hasProofAddress:!!f.proofAddress,
-      photoIdName:f.photoId?.name||null,proofAddressName:f.proofAddress?.name||null,
-      createdAt:today(),_silent:true
-    });
+      plan:f.plan,scores:newScores,
+      has_photo_id:!!f.photoId,has_proof_address:!!f.proofAddress,
+      photo_id_name:f.photoId?.name||null,proof_address_name:f.proofAddress?.name||null,
+      photo_id_data:photoIdData,proof_address_data:proofData,
+      report_files_data:reportFiles.filter(r=>r&&r.data),
+      pending_report_files:(f.pendingFiles||[]).map(x=>x.name),
+      created_at:today(),status:'pending'
+    };
+    try{
+      const{error}=await _supa.from('portal_submissions').insert(submission);
+      if(error)console.error('Submit error:',error);
+    }catch(e){console.error('Submit error:',e);}
     setDone(true);
   };
+
   return(<div className="page-anim">
     {done?<div style={{maxWidth:'600px',margin:'0 auto',textAlign:'center',padding:'48px 20px'}}>
       <div style={{fontSize:'60px',marginBottom:'16px'}}>🙌</div>
       <h2 style={{marginBottom:'8px',color:'var(--accent)',fontSize:'22px'}}>Gracias, {f.nombre}!</h2>
       <p style={{fontSize:'14px',color:'var(--text)',marginBottom:'8px',fontWeight:500}}>Tu informacion fue recibida exitosamente.</p>
       <p style={{fontSize:'13px',color:'var(--text2)',marginBottom:'24px',lineHeight:'1.8'}}>
-        Nuestro equipo revisara tu caso y se pondra en contacto contigo<br/>
+        Tus documentos fueron guardados de forma segura. Nuestro equipo revisara tu caso y se pondra en contacto contigo<br/>
         al correo <strong>{f.email}</strong> en las proximas 24 horas.<br/>
         No necesitas hacer nada mas por ahora.
       </p>
@@ -2940,7 +3001,7 @@ function PgPortal({addClient,settings,toast}){
       <div className="wizard-steps" style={{marginBottom:'32px'}}>{Array.from({length:totalSteps}).map((_,i)=><div key={i+1} className={'wizard-dot'+(i+1<=step?' active':'')}/>)}</div>
       <div className="card" style={{padding:'32px'}}>
         {step===1&&<div><h3 style={{marginBottom:'16px'}}>Paso 1: Bienvenida</h3><p className="text-sm" style={{marginBottom:'16px'}}>{settings.portal?.welcomeMessage||'Bienvenido al proceso de reparación de crédito. Vamos a trabajar juntos para mejorar tu puntaje.'}</p>{settings.portal?.videoUrl&&<div style={{marginBottom:'16px'}}><iframe width="100%" height="200" src={settings.portal.videoUrl} style={{borderRadius:'var(--radius)',border:'1px solid var(--border)'}} allowFullScreen/></div>}</div>}
-        {step===2&&<div><h3 style={{marginBottom:'16px'}}>Paso 2: Información Personal</h3><div className="form-row"><div className="form-group"><label>Nombre</label><input value={f.nombre} onChange={e=>setF({...f,nombre:e.target.value})}/></div><div className="form-group"><label>Apellido</label><input value={f.apellido} onChange={e=>setF({...f,apellido:e.target.value})}/></div></div><div className="form-row"><div className="form-group"><label>Email</label><input type="email" value={f.email} onChange={e=>setF({...f,email:e.target.value})}/></div><div className="form-group"><label>Teléfono</label><input value={f.telefono} onChange={e=>setF({...f,telefono:e.target.value})}/></div></div><div className="form-row"><div className="form-group"><label>Fecha de Nacimiento</label><input type="date" value={f.dob} onChange={e=>setF({...f,dob:e.target.value})}/></div><div className="form-group"><label>SSN (últimos 4)</label><input maxLength="4" value={f.ssn4} onChange={e=>setF({...f,ssn4:e.target.value.replace(/\D/g,'').slice(0,4)})}/></div></div><div className="form-group"><label>Dirección</label><input value={f.direccion} onChange={e=>setF({...f,direccion:e.target.value})}/></div><div className="form-group"><label>Empleador</label><input value={f.employer} onChange={e=>setF({...f,employer:e.target.value})}/></div></div>}
+        {step===2&&<div><h3 style={{marginBottom:'16px'}}>Paso 2: Información Personal</h3><div className="form-row"><div className="form-group"><label>Nombre</label><input value={f.nombre} onChange={e=>setF({...f,nombre:e.target.value})}/></div><div className="form-group"><label>Apellido</label><input value={f.apellido} onChange={e=>setF({...f,apellido:e.target.value})}/></div></div><div className="form-row"><div className="form-group"><label>Email</label><input type="email" value={f.email} onChange={e=>setF({...f,email:e.target.value})}/></div><div className="form-group"><label>Teléfono</label><input value={f.telefono} onChange={e=>setF({...f,telefono:e.target.value})}/></div></div><div className="form-row"><div className="form-group"><label>Fecha de Nacimiento</label><input type="text" value={f.dob} onChange={e=>setF({...f,dob:e.target.value})} placeholder="MM/DD/YYYY" maxLength="10"/></div><div className="form-group"><label>SSN (últimos 4)</label><input maxLength="4" value={f.ssn4} onChange={e=>setF({...f,ssn4:e.target.value.replace(/\D/g,'').slice(0,4)})}/></div></div><div className="form-group"><label>Dirección</label><input value={f.direccion} onChange={e=>setF({...f,direccion:e.target.value})}/></div><div className="form-group"><label>Empleador</label><input value={f.employer} onChange={e=>setF({...f,employer:e.target.value})}/></div></div>}
         {step===3&&<div><h3 style={{marginBottom:'16px'}}>Paso 3: Plan de Servicio</h3><p className="text-sm text-muted" style={{marginBottom:'12px'}}>Selecciona el plan que mejor se adapte a tus necesidades</p><div style={{display:'flex',flexDirection:'column',gap:'12px'}}>{[{id:'consulta',label:'Consulta Inicial',price:settings.tariffs?.consulta||0},{id:'ronda',label:'Ronda Completa',price:settings.tariffs?.ronda||150},{id:'paquete',label:'Paquete Completo',price:settings.tariffs?.paquete||500}].map(plan=><button key={plan.id} className={'card'+(f.plan===plan.id?' accent':'')} style={{padding:'16px',border:'2px solid '+(f.plan===plan.id?'var(--accent)':'var(--border)'),background:'var(--surface)',cursor:'pointer',borderRadius:'var(--radius)',textAlign:'left'}} onClick={()=>setF({...f,plan:plan.id})}><div style={{display:'flex',justifyContent:'space-between',alignItems:'center'}}><div><div style={{fontWeight:600}}>{plan.label}</div><div className="text-xs text-muted">{fmtMoney(plan.price)}</div></div><input type="radio" checked={f.plan===plan.id} readOnly/></div></button>)}</div></div>}
         {step===4&&<div><h3 style={{marginBottom:'16px'}}>Paso 4: Acuerdo de Servicio</h3><div style={{background:'var(--surface2)',padding:'16px',borderRadius:'var(--radius)',maxHeight:'250px',overflow:'auto',marginBottom:'16px',fontSize:'11px',lineHeight:'1.6',color:'var(--text2)'}}>{settings.portal?.agreementText||'CROA - Representación en Materia de Reparación de Crédito\n\nPor este medio confirmo que:\n1. He sido informado sobre mis derechos bajo FCRA\n2. Autorizo la representación para disputas de crédito\n3. Entiendo las limitaciones legales de la reparación de crédito\n4. He recibido copia de este acuerdo'}</div><label className="flex items-center gap-2" style={{cursor:'pointer'}}><input type="checkbox" checked={f.agreedTerms||false} onChange={e=>setF({...f,agreedTerms:e.target.checked})} style={{cursor:'pointer'}}/><span className="text-sm">Acepto los términos y condiciones</span></label></div>}
         {step===5&&<div>
@@ -3146,7 +3207,7 @@ function MAddCli({onSave,onClose}){
     <h3>Nuevo Cliente</h3>
     <div className="form-row"><div className="form-group"><label>Nombre</label><input value={f.nombre} onChange={e=>setF({...f,nombre:e.target.value})}/></div><div className="form-group"><label>Apellido</label><input value={f.apellido} onChange={e=>setF({...f,apellido:e.target.value})}/></div></div>
     <div className="form-row"><div className="form-group"><label>Email</label><input type="email" value={f.email} onChange={e=>setF({...f,email:e.target.value})}/></div><div className="form-group"><label>Teléfono</label><input value={f.telefono} onChange={e=>setF({...f,telefono:e.target.value})}/></div></div>
-    <div className="form-row"><div className="form-group"><label>Fecha de Nacimiento</label><input type="date" value={f.dob} onChange={e=>setF({...f,dob:e.target.value})}/></div><div className="form-group"><label>SSN (últimos 4)</label><input maxLength="4" value={f.ssn4} onChange={e=>setF({...f,ssn4:e.target.value})}/></div></div>
+    <div className="form-row"><div className="form-group"><label>Fecha de Nacimiento</label><input type="text" value={f.dob} onChange={e=>setF({...f,dob:e.target.value})} placeholder="MM/DD/YYYY" maxLength="10"/></div><div className="form-group"><label>SSN (últimos 4)</label><input maxLength="4" value={f.ssn4} onChange={e=>setF({...f,ssn4:e.target.value})}/></div></div>
     <div className="form-group"><label>Dirección</label><input value={f.direccion} onChange={e=>setF({...f,direccion:e.target.value})}/></div>
     <div className="form-row"><div className="form-group"><label>Empleador</label><input value={f.employer} onChange={e=>setF({...f,employer:e.target.value})}/></div><div className="form-group"><label>Etapa</label><select value={f.stage} onChange={e=>setF({...f,stage:e.target.value})}>{STAGES.map(s=><option key={s}>{s}</option>)}</select></div></div>
     <div className="flex gap-2 mt-4"><button className="btn btn-primary" onClick={()=>{if(f.nombre)onSave(f);}}><Icon name="check" size={14}/> Guardar</button><button className="btn btn-outline" onClick={onClose}>Cancelar</button></div>
@@ -3194,3 +3255,6 @@ ReactDOM.createRoot(document.getElementById('root')).render(<App/>);
 </script>
 </body>
 </html>
+<!-- build:20260413184624 -->
+<!-- build:20260413190951 -->
+<!-- build:20260414021651 -->
